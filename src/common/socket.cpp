@@ -278,6 +278,9 @@ static int32 create_session(int32 fd, RecvFunc func_recv, SendFunc func_send, Pa
 #ifndef MINICORE
 	int32 ip_rules = 1;
 	static int32 connect_check(uint32 ip);
+	static bool proxy_is_trusted(uint32 ip);
+	static int32 proxy_recv(int32 fd);
+	static int32 proxy_parse(int32 fd);
 #endif
 
 const char* error_msg(void)
@@ -503,7 +506,10 @@ int32 connect_client(int32 listen_fd)
 	set_nonblocking(fd, 1);
 
 #ifndef MINICORE
-	if( ip_rules && !connect_check(ntohl(client_address.sin_addr.s_addr)) ) {
+	// Connections from a trusted proxy are checked in proxy_parse, once the ip of the client is known
+	bool proxied = proxy_is_trusted(ntohl(client_address.sin_addr.s_addr));
+
+	if( !proxied && ip_rules && !connect_check(ntohl(client_address.sin_addr.s_addr)) ) {
 		do_close(fd);
 		return -1;
 	}
@@ -528,6 +534,13 @@ int32 connect_client(int32 listen_fd)
 
 	create_session(fd, recv_to_fifo, send_from_fifo, default_func_parse);
 	session[fd]->client_addr = ntohl(client_address.sin_addr.s_addr);
+
+#ifndef MINICORE
+	if( proxied ) {
+		session[fd]->func_recv = proxy_recv;
+		session[fd]->func_parse = proxy_parse;
+	}
+#endif
 
 	return fd;
 }
@@ -1100,6 +1113,11 @@ static int32 ddos_autoreset  = 10*60*1000;
 /// The array's index for any ip is ip&0xFFFF
 static ConnectHistory* connect_history[0x10000];
 
+/// Accept PROXY protocol v2 headers from trusted proxies ?
+static bool proxy_protocol = false;
+static AccessControl* proxy_trusted = nullptr;
+static int32 proxy_trustednum = 0;
+
 static int32 connect_check_(uint32 ip);
 
 /// Verifies if the IP can connect. (with debug info)
@@ -1363,6 +1381,115 @@ int32 access_ipmask(const char* str, AccessControl* acc)
 	acc->mask = mask;
 	return 1;
 }
+
+/// Checks if PROXY protocol headers are accepted from the IP.
+static bool proxy_is_trusted(uint32 ip)
+{
+	if( !proxy_protocol )
+		return false;
+
+	for( int32 i = 0; i < proxy_trustednum; ++i ){
+		if( (ip & proxy_trusted[i].mask) == (proxy_trusted[i].ip & proxy_trusted[i].mask) )
+			return true;
+	}
+
+	return false;
+}
+
+/// Receive function of connections from a trusted proxy, until proxy_parse is done.
+/// Received data does not renew the timeout, the header has to be complete within stall_time.
+static int32 proxy_recv(int32 fd)
+{
+	time_t tick = session[fd]->rdata_tick;
+
+	recv_to_fifo(fd);
+	session[fd]->rdata_tick = tick;
+	return 0;
+}
+
+/// Parse function of connections from a trusted proxy, until the IP of the client is known.
+/// The PROXY protocol v2 header is optional, because other servers might connect from a trusted IP without it.
+/// @see https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt
+static int32 proxy_parse(int32 fd)
+{
+	static const uint8 signature[12] = { 0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A };
+
+	if( session[fd]->flag.eof ){
+		do_close(fd);
+		return 0;
+	}
+
+	uint32 ip = session[fd]->client_addr;
+	size_t rest = RFIFOREST(fd);
+
+	// Without the signature it is a regular connection and all of the data belongs to the real parse function
+	if( memcmp(RFIFOP(fd,0), signature, rest < sizeof(signature) ? rest : sizeof(signature)) == 0 ){
+		// signature.12B <version and command>.B <family and protocol>.B <length>.W (network byte order)
+		if( rest < 16 )
+			return 0;
+
+		uint8 command = RFIFOB(fd,12);
+		uint8 family = RFIFOB(fd,13);
+		size_t len = (RFIFOB(fd,14) << 8) | RFIFOB(fd,15);
+		bool valid = 16 + len <= RFIFO_SIZE;
+
+		if( command == 0x21 ){ // PROXY
+			switch( family ){
+				case 0x11: // TCP over IPv4
+					valid = valid && len >= 12;
+					break;
+				case 0x21: // TCP over IPv6
+					valid = valid && len >= 36;
+					break;
+				case 0x00: // unspecified
+				case 0x12: // UDP over IPv4
+				case 0x22: // UDP over IPv6
+				case 0x31: // UNIX stream
+				case 0x32: // UNIX datagram
+					break; // no usable address, keep the IP of the proxy
+				default:
+					valid = false;
+					break;
+			}
+		}else if( command != 0x20 ){ // LOCAL, connection of the proxy itself
+			valid = false;
+		}
+
+		if( !valid ){
+			ShowWarning("proxy_parse: Invalid PROXY protocol header from %d.%d.%d.%d, closing connection #%d.\n", CONVIP(ip), fd);
+			do_close(fd);
+			return 0;
+		}
+
+		if( rest < 16 + len )
+			return 0;
+
+		if( command == 0x21 && family == 0x11 ){
+			ip = MAKEIP(RFIFOB(fd,16), RFIFOB(fd,17), RFIFOB(fd,18), RFIFOB(fd,19));
+		}else if( command == 0x21 && family == 0x21 ){
+			static const uint8 ipv4_mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+
+			if( memcmp(RFIFOP(fd,16), ipv4_mapped, sizeof(ipv4_mapped)) == 0 )
+				ip = MAKEIP(RFIFOB(fd,28), RFIFOB(fd,29), RFIFOB(fd,30), RFIFOB(fd,31));
+			else
+				ShowWarning("proxy_parse: IPv6 clients are not supported, using the IP of the proxy %d.%d.%d.%d for connection #%d.\n", CONVIP(ip), fd);
+		}
+
+		RFIFOSKIP(fd, 16 + len);
+		RFIFOFLUSH(fd);
+	}
+
+	if( ip_rules && !connect_check(ip) ){
+		do_close(fd);
+		return 0;
+	}
+
+	session[fd]->client_addr = ip;
+	session[fd]->rdata_tick = last_tick;
+	session[fd]->func_recv = recv_to_fifo;
+	session[fd]->func_parse = default_func_parse;
+	return session[fd]->func_parse(fd);
+}
 //////////////////////////////
 #endif
 //////////////////////////////
@@ -1430,6 +1557,15 @@ int32 socket_config_read(const char* cfgName)
 				dnsbl_servers.push_back( trim( dnsbl_server ) );
 			}
 		}
+		else if (!strcmpi(w1, "proxy_protocol"))
+			proxy_protocol = (bool)config_switch(w2);
+		else if (!strcmpi(w1, "proxy_trusted")) {
+			RECREATE(proxy_trusted, AccessControl, proxy_trustednum+1);
+			if (access_ipmask(w2, &proxy_trusted[proxy_trustednum]))
+				++proxy_trustednum;
+			else
+				ShowError("socket_config_read: Invalid ip or ip range '%s'!\n", line);
+		}
 #ifdef SOCKET_EPOLL
 		else if( !strcmpi( w1, "epoll_maxevents" ) ){
 			epoll_maxevents = atoi(w2);
@@ -1472,6 +1608,8 @@ void socket_final(void)
 		aFree(access_allow);
 	if( access_deny )
 		aFree(access_deny);
+	if( proxy_trusted )
+		aFree(proxy_trusted);
 #endif
 
 	for( i = 1; i < fd_max; i++ )
